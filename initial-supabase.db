@@ -1,0 +1,330 @@
+-- =====================================================
+-- MIGRACION INICIAL - Print Automático
+-- Base de datos completa con RLS y triggers
+-- =====================================================
+
+-- Habilitar extensiones necesarias
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+
+-- =====================================================
+-- TABLA: profiles
+-- Perfiles extendidos de usuarios
+-- =====================================================
+CREATE TABLE IF NOT EXISTS public.profiles (
+    id UUID REFERENCES auth.users(id) ON DELETE CASCADE PRIMARY KEY,
+    full_name TEXT,
+    phone TEXT,
+    email TEXT,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- RLS para profiles
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own profile"
+    ON public.profiles FOR SELECT
+    USING (auth.uid() = id);
+
+CREATE POLICY "Users can update own profile"
+    ON public.profiles FOR UPDATE
+    USING (auth.uid() = id);
+
+CREATE POLICY "Users can insert own profile"
+    ON public.profiles FOR INSERT
+    WITH CHECK (auth.uid() = id);
+
+-- =====================================================
+-- TABLA: pricing_config
+-- Configuración de precios
+-- =====================================================
+CREATE TABLE IF NOT EXISTS public.pricing_config (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    paper_size TEXT NOT NULL DEFAULT 'A4',
+    color_type TEXT NOT NULL CHECK (color_type IN ('color', 'bw')),
+    price_per_page DECIMAL(10, 2) NOT NULL,
+    is_active BOOLEAN DEFAULT true,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(paper_size, color_type)
+);
+
+-- RLS para pricing_config
+ALTER TABLE public.pricing_config ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Anyone can view active pricing"
+    ON public.pricing_config FOR SELECT
+    USING (is_active = true);
+
+-- Insertar precios iniciales
+INSERT INTO public.pricing_config (paper_size, color_type, price_per_page, is_active)
+VALUES 
+    ('A4', 'bw', 0.10, true),
+    ('A4', 'color', 0.50, true)
+ON CONFLICT (paper_size, color_type) DO NOTHING;
+
+-- =====================================================
+-- TABLA: orders
+-- Órdenes de impresión
+-- =====================================================
+CREATE TABLE IF NOT EXISTS public.orders (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE NOT NULL,
+    order_number TEXT UNIQUE NOT NULL,
+    
+    -- Información del archivo
+    file_url TEXT NOT NULL,
+    original_file_name TEXT NOT NULL,
+    file_type TEXT NOT NULL CHECK (file_type IN ('pdf', 'image', 'docx')),
+    converted_file_url TEXT,
+    total_pages INTEGER NOT NULL CHECK (total_pages > 0),
+    
+    -- Especificaciones de impresión
+    paper_size TEXT NOT NULL DEFAULT 'A4',
+    color_type TEXT NOT NULL CHECK (color_type IN ('color', 'bw')),
+    quantity INTEGER NOT NULL DEFAULT 1 CHECK (quantity > 0),
+    
+    -- Cálculos de precio
+    price_per_page DECIMAL(10, 2) NOT NULL,
+    subtotal DECIMAL(10, 2) NOT NULL,
+    tax DECIMAL(10, 2) DEFAULT 0,
+    total DECIMAL(10, 2) NOT NULL,
+    
+    -- Pagos
+    amount_paid DECIMAL(10, 2) DEFAULT 0,
+    remaining_balance DECIMAL(10, 2) NOT NULL,
+    payment_method TEXT CHECK (payment_method IN ('yape', 'plin', 'cash', 'credit')),
+    payment_status TEXT DEFAULT 'pending' CHECK (payment_status IN ('pending', 'partial', 'completed')),
+    
+    -- Estado y seguimiento
+    status TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'processing', 'ready', 'completed', 'cancelled')),
+    
+    -- Tiempos de entrega
+    estimated_delivery TIMESTAMP WITH TIME ZONE,
+    custom_delivery TIMESTAMP WITH TIME ZONE,
+    
+    -- Otros
+    notes TEXT,
+    whatsapp_notified BOOLEAN DEFAULT false,
+    
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Índices para orders
+CREATE INDEX IF NOT EXISTS idx_orders_user_id ON public.orders(user_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON public.orders(status);
+CREATE INDEX IF NOT EXISTS idx_orders_created_at ON public.orders(created_at DESC);
+
+-- RLS para orders
+ALTER TABLE public.orders ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own orders"
+    ON public.orders FOR SELECT
+    USING (auth.uid() = user_id);
+
+CREATE POLICY "Users can create own orders"
+    ON public.orders FOR INSERT
+    WITH CHECK (auth.uid() = user_id);
+
+CREATE POLICY "Users can update own orders"
+    ON public.orders FOR UPDATE
+    USING (auth.uid() = user_id);
+
+-- =====================================================
+-- TABLA: payments
+-- Registros de pagos
+-- =====================================================
+CREATE TABLE IF NOT EXISTS public.payments (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    order_id UUID REFERENCES public.orders(id) ON DELETE CASCADE NOT NULL,
+    amount DECIMAL(10, 2) NOT NULL CHECK (amount > 0),
+    
+    -- Detalles del pago
+    payment_method TEXT NOT NULL CHECK (payment_method IN ('yape', 'plin', 'cash', 'credit')),
+    
+    -- Para pagos con Yape/Plin
+    yape_transaction_id TEXT,
+    yape_phone TEXT,
+    
+    -- Control de pagos parciales
+    is_partial BOOLEAN DEFAULT false,
+    
+    -- Estado y notas
+    status TEXT DEFAULT 'pending' CHECK (status IN ('pending', 'verified', 'completed', 'failed')),
+    notes TEXT,
+    
+    paid_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Índices para payments
+CREATE INDEX IF NOT EXISTS idx_payments_order_id ON public.payments(order_id);
+CREATE INDEX IF NOT EXISTS idx_payments_status ON public.payments(status);
+
+-- RLS para payments
+ALTER TABLE public.payments ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own payments"
+    ON public.payments FOR SELECT
+    USING (
+        EXISTS (
+            SELECT 1 FROM public.orders 
+            WHERE orders.id = payments.order_id 
+            AND orders.user_id = auth.uid()
+        )
+    );
+
+CREATE POLICY "Users can create payments for own orders"
+    ON public.payments FOR INSERT
+    WITH CHECK (
+        EXISTS (
+            SELECT 1 FROM public.orders 
+            WHERE orders.id = payments.order_id 
+            AND orders.user_id = auth.uid()
+        )
+    );
+
+-- =====================================================
+-- TABLA: notifications
+-- Sistema de notificaciones
+-- =====================================================
+CREATE TABLE IF NOT EXISTS public.notifications (
+    id UUID DEFAULT uuid_generate_v4() PRIMARY KEY,
+    user_id UUID REFERENCES public.profiles(id) ON DELETE CASCADE NOT NULL,
+    order_id UUID REFERENCES public.orders(id) ON DELETE CASCADE,
+    
+    -- Tipo y contenido
+    type TEXT NOT NULL CHECK (type IN ('whatsapp', 'in_app')),
+    message TEXT NOT NULL,
+    
+    -- Estado de WhatsApp
+    whatsapp_status TEXT CHECK (whatsapp_status IN ('sent', 'delivered', 'read', 'failed')),
+    
+    -- Para notificaciones in-app
+    read BOOLEAN DEFAULT false,
+    
+    sent_at TIMESTAMP WITH TIME ZONE,
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+
+-- Índices para notifications
+CREATE INDEX IF NOT EXISTS idx_notifications_user_id ON public.notifications(user_id);
+CREATE INDEX IF NOT EXISTS idx_notifications_read ON public.notifications(read) WHERE type = 'in_app';
+
+-- RLS para notifications
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own notifications"
+    ON public.notifications FOR SELECT
+    USING (auth.uid() = user_id);
+
+CREATE POLICY "Users can update own notifications"
+    ON public.notifications FOR UPDATE
+    USING (auth.uid() = user_id);
+
+-- =====================================================
+-- FUNCIONES Y TRIGGERS
+-- =====================================================
+
+-- Función para actualizar updated_at automáticamente
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger para profiles
+CREATE TRIGGER update_profiles_updated_at
+    BEFORE UPDATE ON public.profiles
+    FOR EACH ROW
+    EXECUTE FUNCTION update_updated_at_column();
+
+-- Trigger para orders
+CREATE TRIGGER update_orders_updated_at
+    BEFORE UPDATE ON public.orders
+    FOR EACH ROW
+    EXECUTE FUNCTION update_updated_at_column();
+
+-- Función para generar número de orden único
+CREATE OR REPLACE FUNCTION generate_order_number()
+RETURNS TEXT AS $$
+DECLARE
+    new_order_number TEXT;
+    exists_check INTEGER;
+BEGIN
+    LOOP
+        -- Generar número: YYYYMMDD-XXXX (ej: 20260202-A1B2)
+        new_order_number := TO_CHAR(NOW(), 'YYYYMMDD') || '-' || 
+                           UPPER(SUBSTRING(MD5(RANDOM()::TEXT) FROM 1 FOR 4));
+        
+        -- Verificar si ya existe
+        SELECT COUNT(*) INTO exists_check 
+        FROM public.orders 
+        WHERE order_number = new_order_number;
+        
+        EXIT WHEN exists_check = 0;
+    END LOOP;
+    
+    RETURN new_order_number;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger para auto-generar order_number si no se proporciona
+CREATE OR REPLACE FUNCTION set_order_number()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.order_number IS NULL OR NEW.order_number = '' THEN
+        NEW.order_number := generate_order_number();
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER set_order_number_trigger
+    BEFORE INSERT ON public.orders
+    FOR EACH ROW
+    EXECUTE FUNCTION set_order_number();
+
+-- =====================================================
+-- STORAGE BUCKET PARA ARCHIVOS
+-- Ejecutar después de crear las tablas
+-- =====================================================
+
+-- Crear bucket para archivos de órdenes
+INSERT INTO storage.buckets (id, name, public)
+VALUES ('order-files', 'order-files', false)
+ON CONFLICT (id) DO NOTHING;
+
+-- Políticas de storage
+CREATE POLICY "Users can upload own order files"
+ON storage.objects FOR INSERT
+WITH CHECK (
+    bucket_id = 'order-files' AND
+    auth.uid()::text = (storage.foldername(name))[1]
+);
+
+CREATE POLICY "Users can view own order files"
+ON storage.objects FOR SELECT
+USING (
+    bucket_id = 'order-files' AND
+    auth.uid()::text = (storage.foldername(name))[1]
+);
+
+CREATE POLICY "Users can delete own order files"
+ON storage.objects FOR DELETE
+USING (
+    bucket_id = 'order-files' AND
+    auth.uid()::text = (storage.foldername(name))[1]
+);
+
+-- =====================================================
+-- FIN DE LA MIGRACIÓN
+-- =====================================================
+
+-- Verificación: Listar todas las tablas creadas
+SELECT table_name 
+FROM information_schema.tables 
+WHERE table_schema = 'public' 
+AND table_name IN ('profiles', 'pricing_config', 'orders', 'payments', 'notifications');
